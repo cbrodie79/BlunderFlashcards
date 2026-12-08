@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 @main
 struct BlunderFlashcardsApp: App {
@@ -9,32 +10,77 @@ struct BlunderFlashcardsApp: App {
     }
 }
 
-// Position before 4. Nf3, following 1. e4 e5 2. Bc4 Nc6 3. d3 Nf6.
-// This is a display fixture, not an engine-classified blunder.
-struct SampleFlashcard {
-    let ranks = [
-        "r.bqkb.r",
-        "pppp.ppp",
-        "..n..n..",
-        "....p...",
-        "..B.P...",
-        "...P....",
-        "PPP..PPP",
-        "RNBQK.NR"
-    ]
-    let from = Square(file: 6, rank: 0)
-    let to = Square(file: 5, rank: 2)
-    let move = "Nf3"
-}
-
-struct Square {
+struct Square: Codable, Sendable {
     let file: Int
-    let rank: Int // zero-based, from White's side
+    let rank: Int
 }
 
 struct ContentView: View {
-    private let card = SampleFlashcard()
-    @AppStorage("sampleFlashcard.note.v1") private var note = ""
+    @AppStorage("sampleFlashcard.note.v1") private var sampleNote = ""
+    @AppStorage("import.username") private var username = ""
+    @State private var platform: Platform = .chess
+    @State private var count = 5
+    @State private var cards: [ReviewCard] = []
+    @State private var completed: Set<String> = []
+    @State private var selected = 0
+    @State private var busy = false
+    @State private var status = ""
+    @State private var job: Task<Void, Never>?
+    private var card: ReviewCard { cards.isEmpty ? .sample : cards[min(selected,cards.count-1)] }
+    private var note: Binding<String> {
+        Binding(get: { cards.isEmpty ? sampleNote : cards[min(selected,cards.count-1)].note },
+                set: { value in
+                    if cards.isEmpty { sampleNote = value }
+                    else { cards[min(selected,cards.count-1)].note = value; save() }
+                })
+    }
+    private struct Stored: Codable { var cards: [ReviewCard]; var completed: Set<String> }
+    private static var storageURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("blunder-cards-v1.json")
+    }
+    private func save() {
+        do {
+            let url = Self.storageURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(Stored(cards: cards, completed: completed)).write(to: url, options: .atomic)
+        } catch { status = "Could not save cards: " + error.localizedDescription }
+    }
+    private func load() {
+        guard let data = try? Data(contentsOf: Self.storageURL), let stored = try? JSONDecoder().decode(Stored.self, from: data) else { return }
+        cards = stored.cards; completed = stored.completed
+    }
+    @MainActor private func runImport() {
+        guard !busy else { return }
+        editingNote = false
+        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = platform, limit = count
+        busy = true; status = "Importing games…"
+        job = Task {
+            defer { busy = false; job = nil }
+            do {
+                let games = try await GameImporter.recent(source, username: user, count: limit)
+                var added = 0, skipped = 0, failed = 0
+                for (index,game) in games.enumerated() {
+                    try Task.checkCancellation()
+                    let key = game.id + ":" + user.lowercased()
+                    if completed.contains(key) { skipped += 1; continue }
+                    status = "Analyzing game \(index+1) of \(games.count)…"
+                    let worker = Task.detached(priority: .userInitiated) { try GameAnalysis.analyze(game, username: user) }
+                    do {
+                        let generated = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+                        try Task.checkCancellation()
+                        let fresh = generated.filter { candidate in !cards.contains(where: { $0.id == candidate.id }) }
+                        cards.append(contentsOf: fresh); added += fresh.count
+                        completed.insert(key); save()
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { failed += 1 }
+                }
+                selected = 0; flipped = false
+                status = "Added \(added) cards · \(skipped) already analyzed · \(failed) failed"
+            } catch is CancellationError { status = "Import cancelled. Completed games saved." }
+            catch { status = error.localizedDescription }
+        }
+    }
     @State private var flipped = false
     @FocusState private var editingNote: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -43,8 +89,35 @@ struct ContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    Picker("Platform", selection: $platform) {
+                        ForEach(Platform.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).disabled(busy)
+                    TextField("Chess username", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(busy)
+                    Picker("Recent games", selection: $count) {
+                        ForEach([1,5,10,20], id: \.self) { Text("\($0)").tag($0) }
+                    }.pickerStyle(.segmented).disabled(busy)
+                    if busy {
+                        ProgressView(status)
+                        Button("Cancel") { job?.cancel() }
+                    } else {
+                        Button("Import & analyze games", action: runImport)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                    if !cards.isEmpty {
+                        HStack {
+                            Button("Previous") { editingNote = false; flipped = false; selected -= 1 }.disabled(selected == 0)
+                            Spacer()
+                            Button("Next") { editingNote = false; flipped = false; selected += 1 }.disabled(selected+1 >= cards.count)
+                        }
+                    }
                     HStack {
-                        Text("FLASHCARD 1 OF 1")
+                        Text(cards.isEmpty ? "EXAMPLE FLASHCARD" : "FLASHCARD \(selected+1) OF \(cards.count)")
                             .tracking(2)
                         Spacer()
                         Text(flipped ? "Back" : "Front")
@@ -84,6 +157,7 @@ struct ContentView: View {
                 .frame(maxWidth: 520)
                 .frame(maxWidth: .infinity)
             }
+            .onAppear { load() }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Blunder Flashcards")
             .navigationBarTitleDisplayMode(.inline)
@@ -100,19 +174,19 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Review your move")
                 .font(.title2.bold())
-            Text("White to move")
+            Text(card.white ? "White to move" : "Black to move")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Chessboard(card: card)
                 .aspectRatio(1, contentMode: .fit)
-                .accessibilityLabel("Chess position before White moves knight from g1 to f3")
+                .accessibilityLabel("Chess position before " + card.move)
             HStack(spacing: 10) {
                 Image(systemName: "arrow.up.right")
                     .foregroundStyle(.orange)
                 Text("Played move: " + card.move)
                     .font(.headline)
             }
-            Text("Example position · No engine analysis")
+            Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Text("Tap the card to write your explanation.")
@@ -135,12 +209,12 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
 
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $note)
+                TextEditor(text: note)
                     .focused($editingNote)
                     .scrollContentBackground(.hidden)
                     .padding(6)
                     .accessibilityLabel("Personal explanation")
-                if note.isEmpty {
+                if note.wrappedValue.isEmpty {
                     Text("Write your lesson in your own words…")
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 11)
@@ -165,6 +239,10 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func formatScore(_ score: Int) -> String {
+        abs(score) > 90000 ? (score > 0 ? "White mates" : "Black mates") : String(format: "%+.2f", Double(score)/100)
+    }
+
     private func flip() {
         editingNote = false
         if reduceMotion {
@@ -178,7 +256,7 @@ struct ContentView: View {
 }
 
 struct Chessboard: View {
-    let card: SampleFlashcard
+    let card: ReviewCard
     private let light = Color(red: 0.94, green: 0.86, blue: 0.73)
     private let dark = Color(red: 0.56, green: 0.43, blue: 0.31)
     private let glyphs: [Character: String] = [
@@ -258,5 +336,328 @@ struct Chessboard: View {
     private func center(_ square: Square, cell: CGFloat) -> CGPoint {
         CGPoint(x: (CGFloat(square.file) + 0.5) * cell,
                 y: (CGFloat(7 - square.rank) + 0.5) * cell)
+    }
+}
+
+enum Platform: String, CaseIterable, Identifiable, Codable, Sendable {
+    case chess = "Chess.com", lichess = "Lichess"
+    var id: String { rawValue }
+}
+struct ImportedGame: Sendable {
+    let id: String
+    let pgn: String
+    let white: String
+    let black: String
+    let date: Double
+}
+enum ImportFailure: LocalizedError {
+    case invalidUser, http(Int), invalidGame, unsupported
+    var errorDescription: String? {
+        switch self {
+        case .invalidUser: return "Enter a valid chess username."
+        case .http(let code): return "Game server returned HTTP \(code)."
+        case .invalidGame: return "Could not read the game's moves."
+        case .unsupported: return "Only standard chess games are supported."
+        }
+    }
+}
+struct GameImporter {
+    struct Archive: Decodable { let archives: [String] }
+    struct ChessResponse: Decodable { let games: [ChessGame] }
+    struct Player: Decodable { let username: String }
+    struct ChessGame: Decodable {
+        let url: String
+        let pgn: String?
+        let white: Player
+        let black: Player
+        let end_time: Double
+        let rules: String
+    }
+    struct LiPlayer: Decodable {
+        struct User: Decodable { let name: String }
+        let user: User?
+    }
+    struct LiGame: Decodable {
+        struct Players: Decodable { let white: LiPlayer; let black: LiPlayer }
+        let id: String
+        let variant: String
+        let status: String
+        let players: Players
+        let pgn: String?
+        let lastMoveAt: Double
+    }
+    static func request(_ url: URL, accept: String = "application/json") async throws -> Data {
+        var request = URLRequest(url: url)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        request.setValue("BlunderFlashcards/0.1", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 45
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ImportFailure.http(0) }
+        guard (200..<300).contains(http.statusCode) else { throw ImportFailure.http(http.statusCode) }
+        return data
+    }
+    static func recent(_ platform: Platform, username: String, count: Int) async throws -> [ImportedGame] {
+        guard !username.isEmpty, username.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { throw ImportFailure.invalidUser }
+        let user = username.lowercased()
+        let decoder = JSONDecoder()
+        if platform == .chess {
+            let base = "https://api.chess.com/pub/player/\(user)/games/archives"
+            let archives = try decoder.decode(Archive.self, from: await request(URL(string: base)!)).archives
+            var games: [ImportedGame] = []
+            for archive in archives.reversed() {
+                try Task.checkCancellation()
+                guard let url = URL(string: archive), url.scheme == "https", url.host == "api.chess.com" else { continue }
+                let response = try decoder.decode(ChessResponse.self, from: await request(url))
+                games += response.games.filter { $0.rules == "chess" && $0.pgn != nil }.map {
+                    ImportedGame(id: "chess:" + $0.url, pgn: $0.pgn!, white: $0.white.username, black: $0.black.username, date: $0.end_time)
+                }
+                if games.count >= count { break }
+            }
+            return Array(games.sorted { $0.date > $1.date }.prefix(count))
+        }
+        var url = URLComponents(string: "https://lichess.org/api/games/user/\(user)")!
+        url.queryItems = [.init(name: "max", value: String(count)), .init(name: "perfType", value: "ultraBullet,bullet,blitz,rapid,classical,correspondence"), .init(name: "pgnInJson", value: "true"), .init(name: "ongoing", value: "false")]
+        let data = try await request(url.url!, accept: "application/x-ndjson")
+        return try String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
+            let g = try decoder.decode(LiGame.self, from: Data(line.utf8))
+            guard g.variant == "standard", !["created","started","aborted"].contains(g.status), let pgn = g.pgn else { return nil }
+            return ImportedGame(id: "lichess:" + g.id, pgn: pgn, white: g.players.white.user?.name ?? "", black: g.players.black.user?.name ?? "", date: g.lastMoveAt / 1000)
+        }
+    }
+}
+
+// Small classical alpha-beta engine: no external engine, network or NNUE weights.
+struct ChessMove: Equatable, Sendable {
+    let from: Int
+    let to: Int
+    var promotion: Int = 0
+    var ep = false
+    var castle = false
+}
+struct Position: Sendable {
+    // a1=0, h8=63; positive pieces are White; P,N,B,R,Q,K = 1...6.
+    var board = [4,2,3,5,6,3,2,4] + Array(repeating: 1, count: 8) + Array(repeating: 0, count: 32) + Array(repeating: -1, count: 8) + [-4,-2,-3,-5,-6,-3,-2,-4]
+    var turn = 1
+    var rights = 15
+    var ep = -1
+    static let knight = [(1,2),(2,1),(-1,2),(-2,1),(1,-2),(2,-1),(-1,-2),(-2,-1)]
+    static let diagonals = [(1,1),(1,-1),(-1,1),(-1,-1)]
+    static let straight = [(1,0),(-1,0),(0,1),(0,-1)]
+    static let values = [0,100,320,330,500,900,0]
+    static func offset(_ square: Int, _ dx: Int, _ dy: Int) -> Int? {
+        let x = square % 8 + dx, y = square / 8 + dy
+        return (0..<8).contains(x) && (0..<8).contains(y) ? y * 8 + x : nil
+    }
+    func attacked(_ target: Int, by color: Int) -> Bool {
+        for dx in [-1,1] {
+            if let p = Self.offset(target, dx, -color), board[p] == color { return true }
+        }
+        for (dx,dy) in Self.knight {
+            if let p = Self.offset(target, dx, dy), board[p] == color * 2 { return true }
+        }
+        for (index, direction) in (Self.diagonals + Self.straight).enumerated() {
+            var square = target
+            var distance = 0
+            while let next = Self.offset(square, direction.0, direction.1) {
+                distance += 1
+                let piece = board[next]
+                if piece != 0 {
+                    if piece == color * 5 || piece == color * (index < 4 ? 3 : 4) || (distance == 1 && piece == color * 6) { return true }
+                    break
+                }
+                square = next
+            }
+        }
+        return false
+    }
+    func checked(_ color: Int) -> Bool {
+        guard let king = board.firstIndex(of: color * 6) else { return true }
+        return attacked(king, by: -color)
+    }
+    func applying(_ move: ChessMove) -> Position {
+        var next = self
+        let piece = board[move.from]
+        next.board[move.from] = 0
+        next.board[move.to] = move.promotion == 0 ? piece : turn * move.promotion
+        if move.ep { next.board[move.to - turn * 8] = 0 }
+        if move.castle {
+            let rookFrom = move.to > move.from ? move.from + 3 : move.from - 4
+            let rookTo = move.to > move.from ? move.from + 1 : move.from - 1
+            next.board[rookTo] = next.board[rookFrom]
+            next.board[rookFrom] = 0
+        }
+        if abs(piece) == 6 { next.rights &= turn == 1 ? 12 : 3 }
+        for (square, bit) in [(0,2),(7,1),(56,8),(63,4)] where move.from == square || move.to == square { next.rights &= ~bit }
+        next.ep = abs(piece) == 1 && abs(move.to - move.from) == 16 ? (move.from + move.to) / 2 : -1
+        next.turn = -turn
+        return next
+    }
+    func legal() -> [ChessMove] {
+        var moves: [ChessMove] = []
+        for from in 0..<64 where board[from] * turn > 0 {
+            let type = abs(board[from])
+            func add(_ to: Int, ep: Bool = false, castle: Bool = false) {
+                guard board[to] * turn <= 0, abs(board[to]) != 6 else { return }
+                if type == 1 && (to / 8 == 0 || to / 8 == 7) {
+                    for promotion in [5,4,3,2] { moves.append(ChessMove(from: from, to: to, promotion: promotion)) }
+                } else { moves.append(ChessMove(from: from, to: to, ep: ep, castle: castle)) }
+            }
+            if type == 1 {
+                if let to = Self.offset(from, 0, turn), board[to] == 0 {
+                    add(to)
+                    if from / 8 == (turn == 1 ? 1 : 6), let two = Self.offset(to, 0, turn), board[two] == 0 { add(two) }
+                }
+                for dx in [-1,1] {
+                    if let to = Self.offset(from, dx, turn) {
+                        if board[to] * turn < 0 { add(to) }
+                        else if to == ep && board[to] == 0 && board[to - turn * 8] == -turn { add(to, ep: true) }
+                    }
+                }
+            } else {
+                let dirs = type == 2 ? Self.knight : type == 3 ? Self.diagonals : type == 4 ? Self.straight : Self.diagonals + Self.straight
+                for (dx,dy) in dirs {
+                    var square = from
+                    while let to = Self.offset(square, dx, dy) {
+                        if board[to] * turn > 0 { break }
+                        add(to)
+                        if board[to] != 0 || type == 2 || type == 6 { break }
+                        square = to
+                    }
+                }
+                if type == 6 && from == (turn == 1 ? 4 : 60) && !checked(turn) {
+                    let bits = turn == 1 ? (1,2) : (4,8)
+                    if rights & bits.0 != 0 && board[from+3] == turn*4 && board[from+1] == 0 && board[from+2] == 0 && !attacked(from+1, by: -turn) && !attacked(from+2, by: -turn) { add(from+2, castle: true) }
+                    if rights & bits.1 != 0 && board[from-4] == turn*4 && board[from-1] == 0 && board[from-2] == 0 && board[from-3] == 0 && !attacked(from-1, by: -turn) && !attacked(from-2, by: -turn) { add(from-2, castle: true) }
+                }
+            }
+        }
+        return moves.filter { !applying($0).checked(turn) }
+    }
+    var ranks: [String] {
+        let symbols = Array("KQRBNP.PNBRQK")
+        return (0..<8).reversed().map { rank in
+            String((0..<8).map { file -> Character in
+                let piece = board[rank*8+file]
+                let glyph = symbols[6 + piece]
+                return piece < 0 ? Character(String(glyph).lowercased()) : glyph
+            })
+        }
+    }
+    static func square(_ value: String) -> Int? {
+        let chars = Array(value)
+        guard chars.count == 2, let file = Array("abcdefgh").firstIndex(of: chars[0]), let rank = chars[1].wholeNumberValue, (1...8).contains(rank) else { return nil }
+        return (rank-1)*8+file
+    }
+    func parseSAN(_ raw: String) -> ChessMove? {
+        let san = raw.replacingOccurrences(of: "[+#!?]+$", with: "", options: .regularExpression).replacingOccurrences(of: "0", with: "O")
+        let moves = legal()
+        if san == "O-O" || san == "O-O-O" { return moves.first { $0.castle && ($0.to > $0.from) == (san == "O-O") } }
+        let regex = try! NSRegularExpression(pattern: "^([KQRBN]?)([a-h]?)([1-8]?)(x?)([a-h][1-8])(?:=?([QRBN]))?$")
+        let ns = san as NSString
+        guard let m = regex.firstMatch(in: san, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        func group(_ i: Int) -> String { m.range(at: i).location == NSNotFound ? "" : ns.substring(with: m.range(at: i)) }
+        let pieces = ["":1,"N":2,"B":3,"R":4,"Q":5,"K":6]
+        guard let dest = Self.square(group(5)), let type = pieces[group(1)] else { return nil }
+        let promotion = group(6).isEmpty ? 0 : (pieces[group(6)] ?? -1)
+        let candidates = moves.filter { move in
+            abs(board[move.from]) == type && move.to == dest && move.promotion == promotion &&
+            (group(2).isEmpty || String(Array("abcdefgh")[move.from%8]) == group(2)) &&
+            (group(3).isEmpty || String(move.from/8+1) == group(3)) &&
+            (group(4) == "x") == (board[move.to] != 0 || move.ep)
+        }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+    func staticScore() -> Int {
+        var score = 0
+        for i in 0..<64 where board[i] != 0 {
+            let piece = board[i], kind = abs(piece), color = piece > 0 ? 1 : -1
+            let x = i%8, y = color == 1 ? i/8 : 7-i/8
+            let center = 7 - abs(2*x-7) + 7 - abs(2*y-7)
+            let bonus = kind == 1 ? y*5 : (kind == 2 || kind == 3 ? center*3 : 0)
+            score += color * (Self.values[kind] + bonus)
+        }
+        return score * turn
+    }
+}
+struct LightEngine {
+    // Fixed-depth search with capture extensions; scores from side to move.
+    static func search(_ p: Position, depth: Int, alpha initial: Int, beta: Int, ply: Int = 0, quiet: Int = 2) -> Int {
+        let legal = p.legal()
+        if legal.isEmpty { return p.checked(p.turn) ? -100000 + ply : 0 }
+        if depth <= 0 && quiet <= 0 { return p.staticScore() }
+        let inCheck = p.checked(p.turn)
+        var alpha = initial
+        var best = -200000
+        var moves = legal
+        if depth <= 0 && !inCheck {
+            best = p.staticScore()
+            if best >= beta { return best }
+            alpha = max(alpha,best)
+            moves = legal.filter { p.board[$0.to] != 0 || $0.ep || $0.promotion != 0 }
+        }
+        func priority(_ m: ChessMove) -> Int { Position.values[abs(p.board[m.to])] * 10 - Position.values[abs(p.board[m.from])] + (m.promotion == 0 ? 0 : 9000) }
+        moves.sort { priority($0) > priority($1) }
+        for move in moves {
+            let score = -search(p.applying(move), depth: depth-1, alpha: -beta, beta: -alpha, ply: ply+1, quiet: depth <= 0 ? quiet-1 : quiet)
+            best = max(best,score)
+            alpha = max(alpha,score)
+            if alpha >= beta { break }
+        }
+        return best
+    }
+    static func whiteScore(_ p: Position, depth: Int = 2) -> Int {
+        p.turn * search(p, depth: depth, alpha: -200000, beta: 200000)
+    }
+    static func isBlunder(before: Int, after: Int, color: Int) -> Bool {
+        (before-after)*color >= 100
+    }
+}
+struct ReviewCard: Codable, Identifiable, Sendable {
+    let id: String
+    let ranks: [String]
+    let from: Square
+    let to: Square
+    let move: String
+    let white: Bool
+    let before: Int?
+    let after: Int?
+    var note: String = ""
+    static let sample = ReviewCard(id: "sample", ranks: ["r.bqkb.r","pppp.ppp","..n..n..","....p...","..B.P...","...P....","PPP..PPP","RNBQK.NR"], from: Square(file: 6,rank: 0), to: Square(file: 5,rank: 2), move: "Nf3", white: true, before: nil, after: nil)
+}
+struct GameAnalysis {
+    static func tokens(_ pgn: String) throws -> [String] {
+        if pgn.range(of: "(?m)^\\s*\\[(FEN|SetUp)\\s", options: .regularExpression) != nil { throw ImportFailure.unsupported }
+        var text = pgn.replacingOccurrences(of: "(?m)^\\s*\\[[^\\n]*\\]\\s*$", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\{[^}]*\\}|;[^\\n]*", with: " ", options: .regularExpression)
+        while text.contains("(") {
+            let next = text.replacingOccurrences(of: "\\([^()]*\\)", with: " ", options: .regularExpression)
+            guard next != text else { throw ImportFailure.invalidGame }
+            text = next
+        }
+        text = text.replacingOccurrences(of: "\\d+\\.(?:\\.\\.)?|\\$\\d+", with: " ", options: .regularExpression)
+        return text.split(whereSeparator: \.isWhitespace).map(String.init).filter { !["1-0","0-1","1/2-1/2","*","e.p."].contains($0) }
+    }
+    static func analyze(_ game: ImportedGame, username: String) throws -> [ReviewCard] {
+        let color: Int
+        if game.white.lowercased() == username.lowercased() { color = 1 }
+        else if game.black.lowercased() == username.lowercased() { color = -1 }
+        else { throw ImportFailure.invalidGame }
+        var p = Position()
+        var cards: [ReviewCard] = []
+        let moves = try tokens(game.pgn)
+        guard !moves.isEmpty else { throw ImportFailure.invalidGame }
+        for (ply,san) in moves.enumerated() {
+            try Task.checkCancellation()
+            guard let move = p.parseSAN(san) else { throw ImportFailure.invalidGame }
+            let next = p.applying(move)
+            if p.turn == color {
+                let before = LightEngine.whiteScore(p), after = LightEngine.whiteScore(next)
+                if LightEngine.isBlunder(before: before, after: after, color: color) {
+                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after))
+                }
+            }
+            p = next
+        }
+        return cards
     }
 }
