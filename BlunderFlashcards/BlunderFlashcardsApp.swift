@@ -168,16 +168,7 @@ struct ContentView: View {
                             .tracking(2)
                         Spacer()
                         Text(flipped ? "Back" : "Front")
-                        Button {
-                            editingNote = false
-                            if card.fen == nil { legacyAnalysisWarning = true }
-                            else { openAnalysis() }
-                        } label: {
-                            Label("Analyze", systemImage: "arrow.up.right.square")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("Analyze on Chess.com")
+
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -268,32 +259,50 @@ struct ContentView: View {
 
     private var front: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Review your move")
-                .font(.title2.bold())
-            Text(card.white ? "White to move" : "Black to move")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Chessboard(card: card)
-                .aspectRatio(1, contentMode: .fit)
-                .accessibilityLabel("Chess position before " + card.move)
-            HStack(spacing: 10) {
-                Image(systemName: "arrow.up.right")
-                    .foregroundStyle(.orange)
-                Text("Played move: " + card.move)
-                    .font(.headline)
+            HStack {
+                Text("Review your move")
+                    .font(.title2.bold())
+                    .onTapGesture(perform: flip)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { flip() }
+                Spacer(minLength: 8)
+                Button {
+                    editingNote = false
+                    if card.fen == nil { legacyAnalysisWarning = true }
+                    else { openAnalysis() }
+                } label: {
+                    Label("Analyze", systemImage: "arrow.up.right.square")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Analyze on Chess.com")
             }
-            Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Text("Tap the card to add notes.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 16) {
+                Text(card.white ? "White to move" : "Black to move")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Chessboard(card: card)
+                    .aspectRatio(1, contentMode: .fit)
+                    .accessibilityLabel("Chess position before " + card.move)
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.up.right")
+                        .foregroundStyle(.orange)
+                    Text("Played move: " + card.move)
+                        .font(.headline)
+                }
+                Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text("Tap the card to add notes.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: flip)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { flip() }
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: flip)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { flip() }
     }
 
     private var back: some View {
