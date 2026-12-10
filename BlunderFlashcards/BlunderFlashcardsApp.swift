@@ -85,6 +85,8 @@ struct ContentView: View {
     @FocusState private var editingNote: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.openURL) private var openURL
+    @State private var legacyAnalysisWarning = false
     @State private var confirmDelete = false
     @State private var loaded = false
 
@@ -166,6 +168,16 @@ struct ContentView: View {
                             .tracking(2)
                         Spacer()
                         Text(flipped ? "Back" : "Front")
+                        Button {
+                            editingNote = false
+                            if card.fen == nil { legacyAnalysisWarning = true }
+                            else { openAnalysis() }
+                        } label: {
+                            Label("Analyze", systemImage: "arrow.up.right.square")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Analyze on Chess.com")
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -229,10 +241,20 @@ struct ContentView: View {
                 Button("Done") { editingNote = false }
             }
         }
+        .alert("Older flashcard", isPresented: $legacyAnalysisWarning) {
+            Button("Continue to Chess.com", action: openAnalysis)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This card predates full position storage. Piece placement and turn are correct, but castling, en passant and move counters are unavailable.")
+        }
         .confirmationDialog("Delete this flashcard?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete flashcard", role: .destructive, action: deleteCurrentCard)
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private func openAnalysis() {
+        if let url = card.analysisURL { openURL(url) }
     }
 
     private func deleteCurrentCard() {
@@ -511,6 +533,8 @@ struct Position: Sendable {
     var turn = 1
     var rights = 15
     var ep = -1
+    var halfmove = 0
+    var fullmove = 1
     static let knight = [(1,2),(2,1),(-1,2),(-2,1),(1,-2),(2,-1),(-1,-2),(-2,-1)]
     static let diagonals = [(1,1),(1,-1),(-1,1),(-1,-1)]
     static let straight = [(1,0),(-1,0),(0,1),(0,-1)]
@@ -560,6 +584,8 @@ struct Position: Sendable {
         if abs(piece) == 6 { next.rights &= turn == 1 ? 12 : 3 }
         for (square, bit) in [(0,2),(7,1),(56,8),(63,4)] where move.from == square || move.to == square { next.rights &= ~bit }
         next.ep = abs(piece) == 1 && abs(move.to - move.from) == 16 ? (move.from + move.to) / 2 : -1
+        next.halfmove = abs(piece) == 1 || board[move.to] != 0 || move.ep ? 0 : halfmove + 1
+        next.fullmove = fullmove + (turn == -1 ? 1 : 0)
         next.turn = -turn
         return next
     }
@@ -603,6 +629,13 @@ struct Position: Sendable {
             }
         }
         return moves.filter { !applying($0).checked(turn) }
+    }
+    var fen: String {
+        let castling = [(1,"K"),(2,"Q"),(4,"k"),(8,"q")]
+            .filter { (rights & $0.0) != 0 }.map { $0.1 }.joined()
+        let target = ep >= 0 ? String(Array("abcdefgh")[ep % 8]) + String(ep / 8 + 1) : "-"
+        return ReviewCard.fenPlacement(ranks) + " " + (turn == 1 ? "w" : "b") + " " +
+            (castling.isEmpty ? "-" : castling) + " " + target + " " + String(halfmove) + " " + String(fullmove)
     }
     var ranks: [String] {
         let symbols = Array("KQRBNP.PNBRQK")
@@ -693,7 +726,32 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     let before: Int?
     let after: Int?
     var note: String = ""
-    static let sample = ReviewCard(id: "sample", ranks: ["r.bqkb.r","pppp.ppp","..n..n..","....p...","..B.P...","...P....","PPP..PPP","RNBQK.NR"], from: Square(file: 6,rank: 0), to: Square(file: 5,rank: 2), move: "Nf3", white: true, before: nil, after: nil)
+    var fen: String? = nil
+
+    static func fenPlacement(_ ranks: [String]) -> String {
+        ranks.map { rank in
+            var result = ""
+            var empty = 0
+            for piece in rank {
+                if piece == "." { empty += 1 }
+                else {
+                    if empty > 0 { result += String(empty); empty = 0 }
+                    result.append(piece)
+                }
+            }
+            if empty > 0 { result += String(empty) }
+            return result
+        }.joined(separator: "/")
+    }
+
+    var analysisURL: URL? {
+        let position = fen ?? (Self.fenPlacement(ranks) + (white ? " w " : " b ") + "- - 0 1")
+        var url = URLComponents(string: "https://www.chess.com/analysis")
+        url?.queryItems = [URLQueryItem(name: "fen", value: position),
+                           URLQueryItem(name: "flip", value: white ? "false" : "true")]
+        return url?.url
+    }
+    static let sample = ReviewCard(id: "sample", ranks: ["r.bqkb.r","pppp.ppp","..n..n..","....p...","..B.P...","...P....","PPP..PPP","RNBQK.NR"], from: Square(file: 6,rank: 0), to: Square(file: 5,rank: 2), move: "Nf3", white: true, before: nil, after: nil, fen: "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P4/PPP2PPP/RNBQK1NR w KQkq - 1 4")
 }
 struct GameAnalysis {
     static func tokens(_ pgn: String) throws -> [String] {
@@ -724,7 +782,7 @@ struct GameAnalysis {
             if p.turn == color {
                 let before = LightEngine.whiteScore(p), after = LightEngine.whiteScore(next)
                 if LightEngine.isBlunder(before: before, after: after, color: color) {
-                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after))
+                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen))
                 }
             }
             p = next
