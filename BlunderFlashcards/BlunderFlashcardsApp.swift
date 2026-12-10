@@ -85,10 +85,42 @@ struct ContentView: View {
     @FocusState private var editingNote: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var confirmDelete = false
+    @State private var loaded = false
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+            VStack(spacing: 16) {
+                NavigationLink {
+                    reviewPage
+                } label: {
+                    Label("Review flashcards", systemImage: "rectangle.on.rectangle")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy)
+                NavigationLink {
+                    importPage
+                } label: {
+                    Label("Import recent games", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding()
+            .frame(maxWidth: 520)
+            .navigationTitle("Blunder Flashcards")
+        }
+        .onAppear {
+            if !loaded { load(); loaded = true }
+        }
+    }
+
+    private var importPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
                     Picker("Platform", selection: $platform) {
                         ForEach(Platform.allCases) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented).disabled(busy)
@@ -109,6 +141,19 @@ struct ContentView: View {
                             .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
                     }
+            }
+            .padding()
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("Import recent games")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var reviewPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
                     if !cards.isEmpty {
                         HStack {
                             Button("Previous") { editingNote = false; flipped = false; selected -= 1 }.disabled(selected == 0)
@@ -145,29 +190,58 @@ struct ContentView: View {
                             .allowsHitTesting(false)
                     }
 
+                    if flipped {
                     Button(action: flip) {
-                        Label(flipped ? "Return to position" : "Flip flashcard",
+                        Label("Flip flashcard",
                               systemImage: "arrow.triangle.2.circlepath")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                }
-                .padding()
-                .frame(maxWidth: 520)
-                .frame(maxWidth: .infinity)
+                    }
             }
-            .onAppear { load() }
-            .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("Blunder Flashcards")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Done") { editingNote = false }
+            .padding()
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear { flipped = false }
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("Review flashcards")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !cards.isEmpty {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button(role: .destructive) {
+                            editingNote = false
+                            confirmDelete = true
+                        } label: {
+                            Label("Delete flashcard", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .accessibilityLabel("Flashcard options")
+                    }
                 }
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { editingNote = false }
             }
         }
+        .confirmationDialog("Delete this flashcard?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete flashcard", role: .destructive, action: deleteCurrentCard)
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func deleteCurrentCard() {
+        guard cards.indices.contains(selected) else { return }
+        editingNote = false
+        flipped = false
+        cards.remove(at: selected)
+        selected = max(0, min(selected, cards.count - 1))
+        save()
     }
 
     private var front: some View {
@@ -189,7 +263,7 @@ struct ContentView: View {
             Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Text("Tap the card to write your explanation.")
+            Text("Tap the card to add notes.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -202,11 +276,8 @@ struct ContentView: View {
 
     private var back: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("My explanation")
+            Text("Notes")
                 .font(.title2.bold())
-            Text("Why was this move bad? What did you overlook, and what will you do differently next time?")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
 
             ZStack(alignment: .topLeading) {
                 TextEditor(text: note)
@@ -215,7 +286,7 @@ struct ContentView: View {
                     .padding(6)
                     .accessibilityLabel("Personal explanation")
                 if note.wrappedValue.isEmpty {
-                    Text("Write your lesson in your own words…")
+                    Text("Add notes…")
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 11)
                         .padding(.top, 14)
