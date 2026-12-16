@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Foundation
 
 @main
@@ -92,31 +93,169 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                NavigationLink {
-                    reviewPage
-                } label: {
-                    Label("Review flashcards", systemImage: "rectangle.on.rectangle")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+            ScrollView {
+                VStack(spacing: 24) {
+                    VStack(spacing: 10) {
+                        homeLogo
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 84, height: 84)
+                            .clipShape(RoundedRectangle(cornerRadius: 22))
+                            .accessibilityHidden(true)
+                        Text("BlunderFlashcards")
+                            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                            .multilineTextAlignment(.center)
+                        Text("Your mistakes. Your puzzles.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 12)
+
+                    if cards.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("Start your collection", systemImage: "sparkles")
+                                .font(.headline)
+                            Text("Import your recent games to turn your blunders into personal flashcards.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(20)
+                        .background(homeSurface, in: RoundedRectangle(cornerRadius: 22))
+                    } else {
+                        homeStatistics
+                    }
+
+                    VStack(spacing: 12) {
+                        NavigationLink {
+                            reviewPage
+                        } label: {
+                            homeAction("Review flashcards", subtitle: cards.isEmpty ? "Explore an example flashcard" : "Revisit your mistakes", symbol: "rectangle.on.rectangle", prominent: !cards.isEmpty)
+                        }
+                        .buttonStyle(HomePressStyle())
+                        .disabled(busy)
+                        NavigationLink {
+                            importPage
+                        } label: {
+                            homeAction("Import recent games", subtitle: "Chess.com or Lichess", symbol: "square.and.arrow.down", prominent: cards.isEmpty)
+                        }
+                        .buttonStyle(HomePressStyle())
+                    }
+                    Text("Every blunder is a lesson.")
+                        .font(.footnote.italic())
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(busy)
-                NavigationLink {
-                    importPage
-                } label: {
-                    Label("Import recent games", systemImage: "square.and.arrow.down")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
+                .padding(24)
+                .frame(maxWidth: 520)
+                .frame(maxWidth: .infinity)
             }
-            .padding()
-            .frame(maxWidth: 520)
+            .background(homeBackground.ignoresSafeArea())
             .navigationTitle("Blunder Flashcards")
+            .toolbar(.hidden, for: .navigationBar)
         }
         .onAppear {
             if !loaded { load(); loaded = true }
+        }
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("reviewedCardIDs.v1") private var reviewedCardIDs = "[]"
+
+    private var reviewedIDs: Set<String> {
+        Set((try? JSONDecoder().decode([String].self, from: Data(reviewedCardIDs.utf8))) ?? [])
+    }
+    private var reviewedCount: Int {
+        let ids = reviewedIDs
+        return cards.filter { ids.contains($0.id) || !$0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+    }
+    private var homeLogo: Image {
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let names = primary["CFBundleIconFiles"] as? [String],
+           let name = names.last,
+           let icon = UIImage(named: name) {
+            return Image(uiImage: icon)
+        }
+        return Image(systemName: "rectangle.on.rectangle.fill")
+    }
+    private var homeBackground: Color {
+        colorScheme == .dark ? Color(red: 0.082, green: 0.106, blue: 0.098) : Color(red: 0.95, green: 0.97, blue: 0.94)
+    }
+    private var homeSurface: Color {
+        colorScheme == .dark ? Color(red: 0.145, green: 0.192, blue: 0.165) : Color.white
+    }
+    private var homeAccent: Color { Color(red: 0.65, green: 0.81, blue: 0.55) }
+
+    private var homeStatistics: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("YOUR FLASHCARDS")
+                .font(.caption.weight(.semibold))
+                .tracking(1.5)
+                .foregroundStyle(.secondary)
+            HStack(alignment: .top) {
+                homeStat(cards.count, label: "Total")
+                Spacer()
+                homeStat(reviewedCount, label: "Reviewed")
+                Spacer()
+                homeStat(cards.count - reviewedCount, label: "Remaining")
+            }
+            ProgressView(value: Double(reviewedCount), total: Double(max(1, cards.count)))
+                .tint(colorScheme == .dark ? homeAccent : Color(red: 0.24, green: 0.45, blue: 0.25))
+            Text("\(Int(Double(reviewedCount) / Double(max(1, cards.count)) * 100))% reviewed")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .background(homeSurface, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private func homeStat(_ value: Int, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value.formatted())
+                .font(.system(.title2, design: .rounded, weight: .bold))
+                .monospacedDigit()
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func homeAction(_ title: String, subtitle: String, symbol: String, prominent: Bool) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: symbol)
+                .font(.title2.weight(.semibold))
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(.headline, design: .rounded))
+                Text(subtitle).font(.subheadline).opacity(0.8)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+        }
+        .foregroundStyle(prominent ? Color(red: 0.09, green: 0.17, blue: 0.10) : Color.primary)
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(prominent ? homeAccent : homeSurface, in: RoundedRectangle(cornerRadius: 20))
+        .contentShape(RoundedRectangle(cornerRadius: 20))
+    }
+
+    private struct HomePressStyle: ButtonStyle {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isEnabled) private var isEnabled
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.5)
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+        }
+    }
+
+    private func markCurrentReviewed() {
+        guard !cards.isEmpty else { return }
+        var ids = reviewedIDs
+        guard ids.insert(card.id).inserted else { return }
+        if let data = try? JSONEncoder().encode(ids.sorted()) {
+            reviewedCardIDs = String(decoding: data, as: UTF8.self)
         }
     }
 
@@ -252,6 +391,11 @@ struct ContentView: View {
         guard cards.indices.contains(selected) else { return }
         editingNote = false
         flipped = false
+        var ids = reviewedIDs
+        ids.remove(card.id)
+        if let data = try? JSONEncoder().encode(ids.sorted()) {
+            reviewedCardIDs = String(decoding: data, as: UTF8.self)
+        }
         cards.remove(at: selected)
         selected = max(0, min(selected, cards.count - 1))
         save()
@@ -347,6 +491,7 @@ struct ContentView: View {
 
     private func flip() {
         editingNote = false
+        if !flipped { markCurrentReviewed() }
         if reduceMotion {
             flipped.toggle()
         } else {
