@@ -422,18 +422,9 @@ struct ContentView: View {
                 .accessibilityLabel("Analyze on Chess.com")
             }
             VStack(alignment: .leading, spacing: 16) {
-                Text(card.white ? "White to move" : "Black to move")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
                 Chessboard(card: card)
                     .aspectRatio(1, contentMode: .fit)
                     .accessibilityLabel("Chess position before " + card.move)
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.up.right")
-                        .foregroundStyle(.orange)
-                    Text("Played move: " + card.move)
-                        .font(.headline)
-                }
                 Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
