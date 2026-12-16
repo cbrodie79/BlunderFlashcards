@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import StockFishKit_iOS
 import Foundation
 
 @main
@@ -7,6 +8,14 @@ struct BlunderFlashcardsApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+#if DEBUG
+                .task {
+                    if ProcessInfo.processInfo.arguments.contains("-testB5") {
+                        do { try await LocalStockfish.shared.testB5() }
+                        catch { assertionFailure("Stockfish regression failed: \(error)") }
+                    }
+                }
+#endif
         }
     }
 }
@@ -64,16 +73,33 @@ struct ContentView: View {
                 for (index,game) in games.enumerated() {
                     try Task.checkCancellation()
                     let key = game.id + ":" + user.lowercased()
-                    if completed.contains(key) { skipped += 1; continue }
-                    status = "Analyzing game \(index+1) of \(games.count)…"
-                    let worker = Task.detached(priority: .userInitiated) { try GameAnalysis.analyze(game, username: user) }
+                    let versionedKey = "sf14:" + key
+                    if completed.contains(versionedKey) { skipped += 1; continue }
+                    let label = "Analyzing game \(index+1) of \(games.count)"
+                    status = label + "…"
                     do {
-                        let generated = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+                        let generated = try await GameAnalysis.analyze(game, username: user) { move, total in
+                            status = "\(label) · move \(move) of \(total)"
+                        }
                         try Task.checkCancellation()
-                        let fresh = generated.filter { candidate in !cards.contains(where: { $0.id == candidate.id }) }
-                        cards.append(contentsOf: fresh); added += fresh.count
-                        completed.insert(key); save()
+                        let old = cards.filter { $0.id.hasPrefix(key + ":") }
+                        let replacements = Set(generated.map(\.id))
+                        cards.removeAll {
+                            $0.id.hasPrefix(key + ":") &&
+                            (replacements.contains($0.id) || $0.note.isEmpty)
+                        }
+                        for var result in generated {
+                            if let prior = old.first(where: { $0.id == result.id }) {
+                                result.note = prior.note
+                            } else { added += 1 }
+                            cards.append(result)
+                        }
+                        selected = 0
+                        flipped = false
+                        completed.insert(versionedKey)
+                        save()
                     } catch is CancellationError { throw CancellationError() }
+                    catch let error as EngineFailure { throw error }
                     catch { failed += 1 }
                 }
                 selected = 0; flipped = false
@@ -273,6 +299,9 @@ struct ContentView: View {
                     Picker("Recent games", selection: $count) {
                         ForEach([1,5,10,20], id: \.self) { Text("\($0)").tag($0) }
                     }.pickerStyle(.segmented).disabled(busy)
+                    Text("Stockfish · Depth 14 · On this device").font(.footnote)
+                    Link("Stockfish source (GPLv3)", destination: URL(string: "https://github.com/SoumitSaha/StockFishKit_iOS/tree/de7bb4f4615b7faf775be148e7a28c8b5e87011a")!)
+                        .font(.footnote)
                     if busy {
                         ProgressView(status)
                         Button("Cancel") { job?.cancel() }
@@ -425,6 +454,9 @@ struct ContentView: View {
                 Chessboard(card: card)
                     .aspectRatio(1, contentMode: .fit)
                     .accessibilityLabel("Chess position before " + card.move)
+                if card.before != nil && card.stockfishDepth == nil {
+                    Text("Older analysis · Unverified by Stockfish").font(.caption)
+                }
                 Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -664,7 +696,7 @@ struct GameImporter {
     }
 }
 
-// Small classical alpha-beta engine: no external engine, network or NNUE weights.
+// Replay imported SAN and construct the full position for Stockfish.
 struct ChessMove: Equatable, Sendable {
     let from: Int
     let to: Int
@@ -683,7 +715,6 @@ struct Position: Sendable {
     static let knight = [(1,2),(2,1),(-1,2),(-2,1),(1,-2),(2,-1),(-1,-2),(-2,-1)]
     static let diagonals = [(1,1),(1,-1),(-1,1),(-1,-1)]
     static let straight = [(1,0),(-1,0),(0,1),(0,-1)]
-    static let values = [0,100,320,330,500,900,0]
     static func offset(_ square: Int, _ dx: Int, _ dy: Int) -> Int? {
         let x = square % 8 + dx, y = square / 8 + dy
         return (0..<8).contains(x) && (0..<8).contains(y) ? y * 8 + x : nil
@@ -816,51 +847,127 @@ struct Position: Sendable {
         }
         return candidates.count == 1 ? candidates[0] : nil
     }
-    func staticScore() -> Int {
-        var score = 0
-        for i in 0..<64 where board[i] != 0 {
-            let piece = board[i], kind = abs(piece), color = piece > 0 ? 1 : -1
-            let x = i%8, y = color == 1 ? i/8 : 7-i/8
-            let center = 7 - abs(2*x-7) + 7 - abs(2*y-7)
-            let bonus = kind == 1 ? y*5 : (kind == 2 || kind == 3 ? center*3 : 0)
-            score += color * (Self.values[kind] + bonus)
-        }
-        return score * turn
+}
+
+enum EngineFailure: LocalizedError {
+    case unavailable
+    var errorDescription: String? {
+        "Stockfish could not finish analysis. Reopen the app and try again."
     }
 }
-struct LightEngine {
-    // Fixed-depth search with capture extensions; scores from side to move.
-    static func search(_ p: Position, depth: Int, alpha initial: Int, beta: Int, ply: Int = 0, quiet: Int = 2) -> Int {
-        let legal = p.legal()
-        if legal.isEmpty { return p.checked(p.turn) ? -100000 + ply : 0 }
-        if depth <= 0 && quiet <= 0 { return p.staticScore() }
-        let inCheck = p.checked(p.turn)
-        var alpha = initial
-        var best = -200000
-        var moves = legal
-        if depth <= 0 && !inCheck {
-            best = p.staticScore()
-            if best >= beta { return best }
-            alpha = max(alpha,best)
-            moves = legal.filter { p.board[$0.to] != 0 || $0.ep || $0.promotion != 0 }
+
+// The package runs UCI on a native thread and delivers callbacks on the main actor.
+@MainActor
+final class LocalStockfish {
+    static let shared = LocalStockfish()
+    private let engine = StockFish_iOS.shared
+    private var started = false
+    private var ready = 0
+    private var searching = false
+    private var occupied = false
+    private var score: Int?
+    private var depth = -1
+    private var terminal = false
+
+    private func receive(_ message: String) {
+        for line in message.split(whereSeparator: { $0.isNewline }) {
+            let words = line.split(whereSeparator: { $0.isWhitespace })
+            if words.first == "readyok" { ready += 1; continue }
+            guard searching else { continue }
+            if words.first == "bestmove" {
+                terminal = words.dropFirst().first == "(none)" || words.dropFirst().first == "0000"
+                searching = false
+                continue
+            }
+            guard words.first == "info", !words.contains("upperbound"), !words.contains("lowerbound"),
+                  let d = words.firstIndex(of: "depth"), d+1 < words.count,
+                  let level = Int(words[d+1]), level >= depth,
+                  let i = words.firstIndex(of: "score"), i+2 < words.count,
+                  let value = Int(words[i+2]) else { continue }
+            switch words[i+1] {
+            case "cp": score = value
+            case "mate": score = value > 0 ? 100000 : -100000
+            default: continue
+            }
+            depth = level
         }
-        func priority(_ m: ChessMove) -> Int { Position.values[abs(p.board[m.to])] * 10 - Position.values[abs(p.board[m.from])] + (m.promotion == 0 ? 0 : 9000) }
-        moves.sort { priority($0) > priority($1) }
-        for move in moves {
-            let score = -search(p.applying(move), depth: depth-1, alpha: -beta, beta: -alpha, ply: ply+1, quiet: depth <= 0 ? quiet-1 : quiet)
-            best = max(best,score)
-            alpha = max(alpha,score)
-            if alpha >= beta { break }
+    }
+
+    private func wait(until done: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !done() {
+            guard ContinuousClock.now < deadline else { throw EngineFailure.unavailable }
+            try await Task.sleep(for: .milliseconds(15))
         }
-        return best
+        try Task.checkCancellation()
     }
-    static func whiteScore(_ p: Position, depth: Int = 2) -> Int {
-        p.turn * search(p, depth: depth, alpha: -200000, beta: 200000)
+
+    func beginGame() async throws {
+        guard !occupied else { throw EngineFailure.unavailable }
+        occupied = true
+        defer { occupied = false }
+        if !started {
+            started = true
+            engine.onMessageReceived = { [weak self] in self?.receive($0) }
+            engine.initEngine()
+        }
+        // Drain a cancelled search before accepting scores for another position.
+        try await wait { self.ready > 0 && !self.searching }
+        let previous = ready
+        engine.send("setoption name Threads value 1")
+        engine.send("setoption name MultiPV value 1")
+        engine.send("setoption name Hash value 32")
+        engine.send("ucinewgame")
+        engine.send("isready")
+        try await wait { self.ready > previous }
     }
-    static func isBlunder(before: Int, after: Int, color: Int) -> Bool {
-        (before-after)*color >= 100
+
+#if DEBUG
+    func testB5() async throws {
+        var p = Position()
+        p.board = Array(repeating: 0, count: 64)
+        p.rights = 0
+        for (square, piece) in [4:4, 6:6, 10:1, 14:1, 15:1, 24:1, 25:1, 29:1,
+                                35: -2, 40: -1, 41: -1, 42:2, 46: -1, 53: -1, 54: -6, 55: -1, 63: -4] {
+            p.board[square] = piece
+        }
+        assert(p.fen == "7r/5pkp/ppN3p1/3n4/PP3P2/8/2P3PP/4R1K1 w - - 0 1")
+        guard let move = p.parseSAN("b5") else { throw ImportFailure.invalidGame }
+        try await beginGame()
+        let before = try await whiteScore(p)
+        let after = try await whiteScore(p.applying(move))
+        assert(!GameAnalysis.isBlunder(before, after, 1))
+        assert(GameAnalysis.isBlunder(100, 0, 1))
+        assert(GameAnalysis.isBlunder(0, 100, -1))
+        assert(!GameAnalysis.isBlunder(0, 99, -1))
+        print("Stockfish b5 regression passed", before, after)
+    }
+#endif
+
+    func whiteScore(_ position: Position) async throws -> Int {
+        guard !occupied, !searching else { throw EngineFailure.unavailable }
+        occupied = true
+        defer { occupied = false }
+        try Task.checkCancellation()
+        score = nil
+        depth = -1
+        terminal = false
+        searching = true
+        engine.send("position fen \(position.fen)")
+        engine.send("go depth 14")
+        do { try await wait { !self.searching } }
+        catch {
+            if searching { engine.stopCurrentCommand() }
+            throw error
+        }
+        guard let result = score, depth >= 14 || terminal || abs(result) == 100000 else {
+            throw EngineFailure.unavailable
+        }
+        // UCI scores are relative to the side to move.
+        return result * position.turn
     }
 }
+
 struct ReviewCard: Codable, Identifiable, Sendable {
     let id: String
     let ranks: [String]
@@ -872,6 +979,7 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     let after: Int?
     var note: String = ""
     var fen: String? = nil
+    var stockfishDepth: Int? = nil
 
     static func fenPlacement(_ ranks: [String]) -> String {
         ranks.map { rank in
@@ -899,6 +1007,9 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     static let sample = ReviewCard(id: "sample", ranks: ["r.bqkb.r","pppp.ppp","..n..n..","....p...","..B.P...","...P....","PPP..PPP","RNBQK.NR"], from: Square(file: 6,rank: 0), to: Square(file: 5,rank: 2), move: "Nf3", white: true, before: nil, after: nil, fen: "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P4/PPP2PPP/RNBQK1NR w KQkq - 1 4")
 }
 struct GameAnalysis {
+    static func isBlunder(_ before: Int, _ after: Int, _ color: Int) -> Bool {
+        (before - after) * color >= 100
+    }
     static func tokens(_ pgn: String) throws -> [String] {
         if pgn.range(of: "(?m)^\\s*\\[(FEN|SetUp)\\s", options: .regularExpression) != nil { throw ImportFailure.unsupported }
         var text = pgn.replacingOccurrences(of: "(?m)^\\s*\\[[^\\n]*\\]\\s*$", with: " ", options: .regularExpression)
@@ -911,7 +1022,7 @@ struct GameAnalysis {
         text = text.replacingOccurrences(of: "\\d+\\.(?:\\.\\.)?|\\$\\d+", with: " ", options: .regularExpression)
         return text.split(whereSeparator: \.isWhitespace).map(String.init).filter { !["1-0","0-1","1/2-1/2","*","e.p."].contains($0) }
     }
-    static func analyze(_ game: ImportedGame, username: String) throws -> [ReviewCard] {
+    static func analyze(_ game: ImportedGame, username: String, progress: @MainActor @Sendable (Int, Int) -> Void) async throws -> [ReviewCard] {
         let color: Int
         if game.white.lowercased() == username.lowercased() { color = 1 }
         else if game.black.lowercased() == username.lowercased() { color = -1 }
@@ -920,14 +1031,17 @@ struct GameAnalysis {
         var cards: [ReviewCard] = []
         let moves = try tokens(game.pgn)
         guard !moves.isEmpty else { throw ImportFailure.invalidGame }
+        try await LocalStockfish.shared.beginGame()
         for (ply,san) in moves.enumerated() {
             try Task.checkCancellation()
             guard let move = p.parseSAN(san) else { throw ImportFailure.invalidGame }
             let next = p.applying(move)
             if p.turn == color {
-                let before = LightEngine.whiteScore(p), after = LightEngine.whiteScore(next)
-                if LightEngine.isBlunder(before: before, after: after, color: color) {
-                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen))
+                await progress(ply / 2 + 1, (moves.count + (color == 1 ? 1 : 0)) / 2)
+                let before = try await LocalStockfish.shared.whiteScore(p)
+                let after = try await LocalStockfish.shared.whiteScore(next)
+                if isBlunder(before, after, color) {
+                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen, stockfishDepth: 14))
                 }
             }
             p = next
