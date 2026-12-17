@@ -73,7 +73,7 @@ struct ContentView: View {
                 for (index,game) in games.enumerated() {
                     try Task.checkCancellation()
                     let key = game.id + ":" + user.lowercased()
-                    let versionedKey = "sf14:" + key
+                    let versionedKey = "sf\(GameAnalysis.searchDepth):" + key
                     if completed.contains(versionedKey) { skipped += 1; continue }
                     let label = "Analyzing game \(index+1) of \(games.count)"
                     status = label + "…"
@@ -303,7 +303,7 @@ struct ContentView: View {
                             ForEach([1,5,10,20], id: \.self) { Text("\($0)").tag($0) }
                         }.pickerStyle(.segmented).disabled(busy)
                     }
-                    Text("Stockfish · Depth 14 · On this device").font(.footnote)
+                    Text("Stockfish · Depth \(GameAnalysis.searchDepth) · On this device").font(.footnote)
                     Link("Stockfish source (GPLv3)", destination: URL(string: "https://github.com/SoumitSaha/StockFishKit_iOS/tree/de7bb4f4615b7faf775be148e7a28c8b5e87011a")!)
                         .font(.footnote)
                     if busy {
@@ -458,8 +458,8 @@ struct ContentView: View {
                 Chessboard(card: card)
                     .aspectRatio(1, contentMode: .fit)
                     .accessibilityLabel("Chess position before " + card.move)
-                if card.before != nil && card.stockfishDepth == nil {
-                    Text("Older analysis · Unverified by Stockfish").font(.caption)
+                if card.before != nil && card.stockfishDepth != GameAnalysis.searchDepth {
+                    Text("Older analysis · Unverified at depth \(GameAnalysis.searchDepth)").font(.caption)
                 }
                 Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
                     .font(.footnote)
@@ -958,13 +958,13 @@ final class LocalStockfish {
         terminal = false
         searching = true
         engine.send("position fen \(position.fen)")
-        engine.send("go depth 14")
+        engine.send("go depth \(GameAnalysis.searchDepth)")
         do { try await wait { !self.searching } }
         catch {
             if searching { engine.stopCurrentCommand() }
             throw error
         }
-        guard let result = score, depth >= 14 || terminal || abs(result) == 100000 else {
+        guard let result = score, depth >= GameAnalysis.searchDepth || terminal || abs(result) == 100000 else {
             throw EngineFailure.unavailable
         }
         // UCI scores are relative to the side to move.
@@ -1011,6 +1011,8 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     static let sample = ReviewCard(id: "sample", ranks: ["r.bqkb.r","pppp.ppp","..n..n..","....p...","..B.P...","...P....","PPP..PPP","RNBQK.NR"], from: Square(file: 6,rank: 0), to: Square(file: 5,rank: 2), move: "Nf3", white: true, before: nil, after: nil, fen: "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P4/PPP2PPP/RNBQK1NR w KQkq - 1 4")
 }
 struct GameAnalysis {
+    static let searchDepth = 18
+
     static func isBlunder(_ before: Int, _ after: Int, _ color: Int) -> Bool {
         (before - after) * color >= 100
     }
@@ -1045,7 +1047,7 @@ struct GameAnalysis {
                 let before = try await LocalStockfish.shared.whiteScore(p)
                 let after = try await LocalStockfish.shared.whiteScore(next)
                 if isBlunder(before, after, color) {
-                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen, stockfishDepth: 14))
+                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen, stockfishDepth: searchDepth))
                 }
             }
             p = next
