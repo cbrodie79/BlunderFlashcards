@@ -918,7 +918,7 @@ final class LocalStockfish {
         // Drain a cancelled search before accepting scores for another position.
         try await wait { self.ready > 0 && !self.searching }
         let previous = ready
-        engine.send("setoption name Threads value 1")
+        engine.send("setoption name Threads value 2")
         engine.send("setoption name MultiPV value 1")
         engine.send("setoption name Hash value 32")
         engine.send("ucinewgame")

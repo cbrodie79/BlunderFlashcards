@@ -1,6 +1,6 @@
 # Blunder Flashcards
 
-Import Chess.com or Lichess games and review mistakes on iPhone. Stockfish runs locally at depth 18 with one search thread and a 32 MB hash table. Both NNUE files ship with the package. Network access is needed for game downloads.
+Import Chess.com or Lichess games and review mistakes on iPhone. Stockfish runs locally at depth 18 with two search threads and a 32 MB hash table. Both NNUE files ship with the package. Network access is needed for game downloads.
 
 ## Run
 1. Clone this repository and open BlunderFlashcards.xcodeproj in Xcode 15 or later.
