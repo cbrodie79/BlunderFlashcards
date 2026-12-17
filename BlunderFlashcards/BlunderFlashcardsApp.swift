@@ -296,9 +296,13 @@ struct ContentView: View {
                         .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
                         .disabled(busy)
-                    Picker("Recent games", selection: $count) {
-                        ForEach([1,5,10,20], id: \.self) { Text("\($0)").tag($0) }
-                    }.pickerStyle(.segmented).disabled(busy)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("How many recent games?")
+                            .font(.headline)
+                        Picker("Recent games", selection: $count) {
+                            ForEach([1,5,10,20], id: \.self) { Text("\($0)").tag($0) }
+                        }.pickerStyle(.segmented).disabled(busy)
+                    }
                     Text("Stockfish · Depth 14 · On this device").font(.footnote)
                     Link("Stockfish source (GPLv3)", destination: URL(string: "https://github.com/SoumitSaha/StockFishKit_iOS/tree/de7bb4f4615b7faf775be148e7a28c8b5e87011a")!)
                         .font(.footnote)
