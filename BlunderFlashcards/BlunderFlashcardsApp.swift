@@ -1,6 +1,6 @@
 import SwiftUI
 import UIKit
-import StockFishKit_iOS
+import ArasanEmbedded
 import Foundation
 
 @main
@@ -11,8 +11,8 @@ struct BlunderFlashcardsApp: App {
 #if DEBUG
                 .task {
                     if ProcessInfo.processInfo.arguments.contains("-testB5") {
-                        do { try await LocalStockfish.shared.testB5() }
-                        catch { assertionFailure("Stockfish regression failed: \(error)") }
+                        do { try await LocalArasan.shared.testB5() }
+                        catch { assertionFailure("Arasan regression failed: \(error)") }
                     }
                 }
 #endif
@@ -119,6 +119,7 @@ struct ContentView: View {
                 status = "Added \(added) cards · \(skippedGameNumbers.count) already analyzed · \(failed) failed"
             } catch is CancellationError { status = "Import cancelled. Completed games saved." }
             catch { status = error.localizedDescription }
+            await LocalArasan.shared.finish()
         }
     }
     @State private var flipped = false
@@ -343,8 +344,8 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
-                    Text("Stockfish · Depth \(GameAnalysis.searchDepth) · On this device").font(.footnote)
-                    Link("Stockfish source (GPLv3)", destination: URL(string: "https://github.com/SoumitSaha/StockFishKit_iOS/tree/de7bb4f4615b7faf775be148e7a28c8b5e87011a")!)
+                    Text("Arasan · Depth \(GameAnalysis.searchDepth) · On this device").font(.footnote)
+                    Link("Arasan source (MIT)", destination: URL(string: "https://github.com/Trickfest/ArasanEmbedded/tree/e6c8b3d915a3ab51834091adb195449fe6439b74")!)
                         .font(.footnote)
                     if busy {
                         ProgressView(status)
@@ -524,8 +525,10 @@ struct ContentView: View {
                     .accessibilityLabel("Chess position before " + card.move)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
-                    if let depth = card.stockfishDepth {
-                        Text("Stockfish · Depth \(depth)")
+                    if let engine = card.analysisEngine, let depth = card.analysisDepth {
+                        Text("\(engine) · Depth \(depth)")
+                    } else if let depth = card.stockfishDepth {
+                        Text("Stockfish · Depth \(depth) · Previous analysis")
                     } else if card.before != nil {
                         Text("Legacy analysis · Engine/depth not recorded")
                     }
@@ -771,7 +774,7 @@ struct GameImporter {
     }
 }
 
-// Replay imported SAN and construct the full position for Stockfish.
+// Replay imported SAN and construct the full position for Arasan.
 struct ChessMove: Equatable, Sendable {
     let from: Int
     let to: Int
@@ -926,75 +929,131 @@ struct Position: Sendable {
 
 enum EngineFailure: LocalizedError {
     case unavailable
+    case startup(String)
+
     var errorDescription: String? {
-        "Stockfish could not finish analysis. Reopen the app and try again."
+        switch self {
+        case .unavailable: return "Arasan could not finish analysis. Try importing again."
+        case .startup(let message): return "Arasan error: " + message
+        }
     }
 }
 
-// The package runs UCI on a native thread and delivers callbacks on the main actor.
+// ArasanEmbedded delivers ordered UCI lines on a native background queue.
+// Consume a single stream on the main actor so callbacks stay in protocol order.
 @MainActor
-final class LocalStockfish {
-    static let shared = LocalStockfish()
-    private let engine = StockFish_iOS.shared
-    private var started = false
+final class LocalArasan {
+    static let shared = LocalArasan()
+    private var engine: ArasanEngine?
+    private var outputTask: Task<Void, Never>?
+    private var uciReady = false
     private var ready = 0
     private var searching = false
     private var occupied = false
     private var score: Int?
     private var depth = -1
-    private var terminal = false
+    private var engineError: String?
 
-    private func receive(_ message: String) {
-        for line in message.split(whereSeparator: { $0.isNewline }) {
-            let words = line.split(whereSeparator: { $0.isWhitespace })
-            if words.first == "readyok" { ready += 1; continue }
-            guard searching else { continue }
-            if words.first == "bestmove" {
-                terminal = words.dropFirst().first == "(none)" || words.dropFirst().first == "0000"
-                searching = false
-                continue
-            }
-            guard words.first == "info", !words.contains("upperbound"), !words.contains("lowerbound"),
-                  let d = words.firstIndex(of: "depth"), d+1 < words.count,
-                  let level = Int(words[d+1]), level >= depth,
-                  let i = words.firstIndex(of: "score"), i+2 < words.count,
-                  let value = Int(words[i+2]) else { continue }
-            switch words[i+1] {
-            case "cp": score = value
-            case "mate": score = value > 0 ? 100000 : -100000
-            default: continue
-            }
-            depth = level
+    private func receive(_ line: String) {
+        if line.hasPrefix("info string ArasanEmbedded error") {
+            engineError = line
+            return
         }
+        let words = line.split(whereSeparator: { $0.isWhitespace })
+        if words.first == "uciok" { uciReady = true; return }
+        if words.first == "readyok" { ready += 1; return }
+        guard searching else { return }
+        if words.first == "bestmove" {
+            searching = false
+            return
+        }
+        guard words.first == "info", !words.contains("upperbound"), !words.contains("lowerbound"),
+              let d = words.firstIndex(of: "depth"), d+1 < words.count,
+              let level = Int(words[d+1]), level >= depth,
+              let i = words.firstIndex(of: "score"), i+2 < words.count,
+              let value = Int(words[i+2]) else { return }
+        if let pv = words.firstIndex(of: "multipv"), pv+1 < words.count, words[pv+1] != "1" { return }
+        switch words[i+1] {
+        case "cp": score = value
+        case "mate": score = value > 0 ? 100000 : -100000
+        default: return
+        }
+        depth = level
     }
 
     private func wait(until done: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(60)
-        while !done() {
-            guard ContinuousClock.now < deadline else { throw EngineFailure.unavailable }
+        while true {
+            try Task.checkCancellation()
+            if let error = engineError { throw EngineFailure.startup(error) }
+            if done() { return }
+            guard engine?.isRunning == true, ContinuousClock.now < deadline else { throw EngineFailure.unavailable }
             try await Task.sleep(for: .milliseconds(15))
         }
-        try Task.checkCancellation()
+    }
+
+    private func shutDown() async {
+        outputTask?.cancel()
+        outputTask = nil
+        let oldEngine = engine
+        engine = nil
+        // Native teardown blocks; never perform it on the UI actor.
+        await Task.detached { oldEngine?.stop() }.value
+        uciReady = false
+        ready = 0
+        searching = false
+        score = nil
+        depth = -1
+        engineError = nil
+    }
+
+    func finish() async {
+        guard !occupied else { return }
+        occupied = true
+        defer { occupied = false }
+        await shutDown()
+    }
+
+    private func startIfNeeded() async throws {
+        if engine?.isRunning == true { return }
+        if engine != nil { await shutDown() }
+        let (lines, output) = AsyncStream<String>.makeStream()
+        let session = ArasanEngine { line in output.yield(line) }
+        engine = session
+        outputTask = Task { @MainActor [weak self] in
+            for await line in lines {
+                guard !Task.isCancelled else { break }
+                self?.receive(line)
+            }
+        }
+        do {
+            try await Task.detached { try session.start() }.value
+        } catch {
+            throw EngineFailure.startup(error.localizedDescription)
+        }
+        try await wait { self.uciReady && self.ready > 0 }
     }
 
     func beginGame() async throws {
         guard !occupied else { throw EngineFailure.unavailable }
         occupied = true
         defer { occupied = false }
-        if !started {
-            started = true
-            engine.onMessageReceived = { [weak self] in self?.receive($0) }
-            engine.initEngine()
+        do {
+            try await startIfNeeded()
+            guard let engine else { throw EngineFailure.unavailable }
+            try await wait { self.uciReady && self.ready > 0 && !self.searching }
+            let previous = ready
+            // ArasanEmbedded deliberately fixes Threads at one for safe teardown.
+            engine.sendCommand("setoption name MultiPV value 1")
+            engine.sendCommand("setoption name Hash value 32")
+            engine.sendCommand("setoption name Position learning value false")
+            engine.sendCommand("ucinewgame")
+            engine.sendCommand("isready")
+            try await wait { self.ready > previous }
+        } catch {
+            await shutDown()
+            throw error
         }
-        // Drain a cancelled search before accepting scores for another position.
-        try await wait { self.ready > 0 && !self.searching }
-        let previous = ready
-        engine.send("setoption name Threads value 4")
-        engine.send("setoption name MultiPV value 1")
-        engine.send("setoption name Hash value 32")
-        engine.send("ucinewgame")
-        engine.send("isready")
-        try await wait { self.ready > previous }
     }
 
 #if DEBUG
@@ -1025,34 +1084,43 @@ final class LocalStockfish {
         let secondKey = GameAnalysis.completionKey(for: gameKey, threshold: 100)
         let otherKey = GameAnalysis.completionKey(for: "other:user", threshold: 50)
         assert(firstKey != secondKey)
-        let updated = GameAnalysis.updatedCompletions([firstKey, otherKey, "sf18:game:user"], gameKey: gameKey, threshold: 100)
+        let updated = GameAnalysis.updatedCompletions([firstKey, otherKey, "sf18:game:user", "sf14-t100:game:user"], gameKey: gameKey, threshold: 100)
         assert(updated == [secondKey, otherKey])
         assert(!updated.contains(firstKey))
-        print("Stockfish b5 regression passed", before, after)
+        assert(!updated.contains("sf14-t100:game:user"))
+        print("Arasan b5 regression passed", before, after)
+        await finish()
     }
 #endif
 
     func whiteScore(_ position: Position) async throws -> Int {
-        guard !occupied, !searching else { throw EngineFailure.unavailable }
+        guard !occupied, !searching, let engine else { throw EngineFailure.unavailable }
         occupied = true
         defer { occupied = false }
         try Task.checkCancellation()
+
+        // No UCI search is needed for a terminal position; some engines do not
+        // emit a score when bestmove is 0000. Use the known game outcome.
+        if position.legal().isEmpty {
+            return position.checked(position.turn) ? -100000 * position.turn : 0
+        }
+
         score = nil
         depth = -1
-        terminal = false
         searching = true
-        engine.send("position fen \(position.fen)")
-        engine.send("go depth \(GameAnalysis.searchDepth)")
-        do { try await wait { !self.searching } }
-        catch {
-            if searching { engine.stopCurrentCommand() }
+        engine.sendCommand("position fen \(position.fen)")
+        engine.sendCommand("go depth \(GameAnalysis.searchDepth)")
+        do {
+            try await wait { !self.searching }
+            // Arasan can end a fixed-depth search early on a forced move or
+            // proven result. Require an exact score, not an aspiration bound.
+            guard let result = score else { throw EngineFailure.unavailable }
+            return result * position.turn
+        } catch {
+            if searching { engine.sendCommand("stop") }
+            await shutDown()
             throw error
         }
-        guard let result = score, depth >= GameAnalysis.searchDepth || terminal || abs(result) == 100000 else {
-            throw EngineFailure.unavailable
-        }
-        // UCI scores are relative to the side to move.
-        return result * position.turn
     }
 }
 
@@ -1067,7 +1135,10 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     let after: Int?
     var note: String = ""
     var fen: String? = nil
+    // Retained for decoding cards generated by the previous app version.
     var stockfishDepth: Int? = nil
+    var analysisEngine: String? = nil
+    var analysisDepth: Int? = nil
     var retainedNoteOnly: Bool? = nil
 
     static func fenPlacement(_ ranks: [String]) -> String {
@@ -1099,7 +1170,7 @@ struct GameAnalysis {
     static let searchDepth = 14
 
     static func completionKey(for gameKey: String, threshold: Int) -> String {
-        "sf\(searchDepth)-t\(threshold):" + gameKey
+        "arasan181-d\(searchDepth)-t\(threshold):" + gameKey
     }
 
     static func updatedCompletions(_ completed: Set<String>, gameKey: String, threshold: Int) -> Set<String> {
@@ -1132,17 +1203,17 @@ struct GameAnalysis {
         var cards: [ReviewCard] = []
         let moves = try tokens(game.pgn)
         guard !moves.isEmpty else { throw ImportFailure.invalidGame }
-        try await LocalStockfish.shared.beginGame()
+        try await LocalArasan.shared.beginGame()
         for (ply,san) in moves.enumerated() {
             try Task.checkCancellation()
             guard let move = p.parseSAN(san) else { throw ImportFailure.invalidGame }
             let next = p.applying(move)
             if p.turn == color {
                 await progress(ply / 2 + 1, (moves.count + (color == 1 ? 1 : 0)) / 2)
-                let before = try await LocalStockfish.shared.whiteScore(p)
-                let after = try await LocalStockfish.shared.whiteScore(next)
+                let before = try await LocalArasan.shared.whiteScore(p)
+                let after = try await LocalArasan.shared.whiteScore(next)
                 if isBlunder(before, after, color, threshold: threshold) {
-                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen, stockfishDepth: searchDepth))
+                    cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen, analysisEngine: "Arasan", analysisDepth: searchDepth))
                 }
             }
             p = next
