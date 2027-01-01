@@ -30,6 +30,9 @@ struct ContentView: View {
     @AppStorage("import.username") private var username = ""
     @State private var platform: Platform = .chess
     @State private var count = 5
+    @AppStorage("import.blunderThreshold") private var blunderThreshold = -1.0
+    @State private var showThresholdHelp = false
+    @State private var skippedGameNumbers: [Int] = []
     @State private var cards: [ReviewCard] = []
     @State private var completed: Set<String> = []
     @State private var selected = 0
@@ -64,21 +67,26 @@ struct ContentView: View {
         editingNote = false
         let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = platform, limit = count
+        let threshold = Int((-blunderThreshold * 100).rounded())
+        skippedGameNumbers = []
         busy = true; status = "Importing games…"
         job = Task {
             defer { busy = false; job = nil }
             do {
                 let games = try await GameImporter.recent(source, username: user, count: limit)
-                var added = 0, skipped = 0, failed = 0
+                var added = 0, failed = 0
                 for (index,game) in games.enumerated() {
                     try Task.checkCancellation()
                     let key = game.id + ":" + user.lowercased()
-                    let versionedKey = "sf\(GameAnalysis.searchDepth):" + key
-                    if completed.contains(versionedKey) { skipped += 1; continue }
+                    let versionedKey = GameAnalysis.completionKey(for: key, threshold: threshold)
+                    if completed.contains(versionedKey) {
+                        skippedGameNumbers.append(index + 1)
+                        continue
+                    }
                     let label = "Analyzing game \(index+1) of \(games.count)"
                     status = label + "…"
                     do {
-                        let generated = try await GameAnalysis.analyze(game, username: user) { move, total in
+                        let generated = try await GameAnalysis.analyze(game, username: user, threshold: threshold) { move, total in
                             status = "\(label) · move \(move) of \(total)"
                         }
                         try Task.checkCancellation()
@@ -88,6 +96,10 @@ struct ContentView: View {
                             $0.id.hasPrefix(key + ":") &&
                             (replacements.contains($0.id) || $0.note.isEmpty)
                         }
+                        // Preserve annotated cards that are no longer flagged, but clearly identify them.
+                        for index in cards.indices where cards[index].id.hasPrefix(key + ":") {
+                            cards[index].retainedNoteOnly = true
+                        }
                         for var result in generated {
                             if let prior = old.first(where: { $0.id == result.id }) {
                                 result.note = prior.note
@@ -96,14 +108,15 @@ struct ContentView: View {
                         }
                         selected = 0
                         flipped = false
-                        completed.insert(versionedKey)
+                        // Only the latest settings describe the current collection for this game.
+                        completed = GameAnalysis.updatedCompletions(completed, gameKey: key, threshold: threshold)
                         save()
                     } catch is CancellationError { throw CancellationError() }
                     catch let error as EngineFailure { throw error }
                     catch { failed += 1 }
                 }
                 selected = 0; flipped = false
-                status = "Added \(added) cards · \(skipped) already analyzed · \(failed) failed"
+                status = "Added \(added) cards · \(skippedGameNumbers.count) already analyzed · \(failed) failed"
             } catch is CancellationError { status = "Import cancelled. Completed games saved." }
             catch { status = error.localizedDescription }
         }
@@ -303,6 +316,33 @@ struct ContentView: View {
                             ForEach([1,5,10,20], id: \.self) { Text("\($0)").tag($0) }
                         }.pickerStyle(.segmented).disabled(busy)
                     }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Blunder threshold").font(.headline)
+                            Button {
+                                showThresholdHelp = true
+                            } label: {
+                                Image(systemName: "questionmark.circle")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("About the blunder threshold")
+                            Spacer()
+                            Text(String(format: "%.1f", blunderThreshold))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $blunderThreshold, in: -5.0 ... -0.5, step: 0.5)
+                            .accessibilityLabel("Blunder threshold")
+                            .accessibilityValue(String(format: "%.1f", blunderThreshold))
+                            .disabled(busy)
+                        HStack {
+                            Text("Larger mistakes")
+                            Spacer()
+                            Text("More cards")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                     Text("Stockfish · Depth \(GameAnalysis.searchDepth) · On this device").font(.footnote)
                     Link("Stockfish source (GPLv3)", destination: URL(string: "https://github.com/SoumitSaha/StockFishKit_iOS/tree/de7bb4f4615b7faf775be148e7a28c8b5e87011a")!)
                         .font(.footnote)
@@ -315,10 +355,20 @@ struct ContentView: View {
                             .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
                     }
+                    if !skippedGameNumbers.isEmpty {
+                        Label("Already analyzed — skipped " + (skippedGameNumbers.count == 1 ? "game " : "games ") + skippedGameNumbers.map { String($0) }.joined(separator: ", "), systemImage: "checkmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
             }
             .padding()
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
+        }
+        .alert("Blunder threshold", isPresented: $showThresholdHelp) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("A move becomes a flashcard when your evaluation drops by at least this amount, measured in pawn units, regardless of which color you play. For example, −1.0 means a loss of one pawn-equivalent or more. Choose −0.5 for more flashcards, or −2.0 for larger mistakes. Reimporting a game with a different threshold analyzes it again.")
         }
         .navigationTitle("Import recent games")
         .navigationBarTitleDisplayMode(.inline)
@@ -331,6 +381,11 @@ struct ContentView: View {
                     if !cards.isEmpty {
                         HStack {
                             Button("Previous") { editingNote = false; flipped = false; selected -= 1 }.disabled(selected == 0)
+                            Spacer()
+                            Button(action: shuffleCards) {
+                                Label("Shuffle", systemImage: "shuffle")
+                            }
+                            .disabled(cards.count < 2)
                             Spacer()
                             Button("Next") { editingNote = false; flipped = false; selected += 1 }.disabled(selected+1 >= cards.count)
                         }
@@ -420,6 +475,15 @@ struct ContentView: View {
         if let url = card.analysisURL { openURL(url) }
     }
 
+    private func shuffleCards() {
+        guard cards.count > 1 else { return }
+        editingNote = false
+        flipped = false
+        cards.shuffle()
+        selected = 0
+        save()
+    }
+
     private func deleteCurrentCard() {
         guard cards.indices.contains(selected) else { return }
         editingNote = false
@@ -458,12 +522,19 @@ struct ContentView: View {
                 Chessboard(card: card)
                     .aspectRatio(1, contentMode: .fit)
                     .accessibilityLabel("Chess position before " + card.move)
-                if card.before != nil && card.stockfishDepth != GameAnalysis.searchDepth {
-                    Text("Older analysis · Unverified at depth \(GameAnalysis.searchDepth)").font(.caption)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
+                    if let depth = card.stockfishDepth {
+                        Text("Stockfish · Depth \(depth)")
+                    } else if card.before != nil {
+                        Text("Legacy analysis · Engine/depth not recorded")
+                    }
+                    if card.retainedNoteOnly == true {
+                        Text("Saved note · Not flagged by latest import")
+                    }
                 }
-                Text(card.before.map { before in "White evaluation: " + formatScore(before) + " → " + formatScore(card.after ?? 0) } ?? "Example position · No engine analysis")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 Text("Tap the card to add notes.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -918,7 +989,7 @@ final class LocalStockfish {
         // Drain a cancelled search before accepting scores for another position.
         try await wait { self.ready > 0 && !self.searching }
         let previous = ready
-        engine.send("setoption name Threads value 2")
+        engine.send("setoption name Threads value 4")
         engine.send("setoption name MultiPV value 1")
         engine.send("setoption name Hash value 32")
         engine.send("ucinewgame")
@@ -944,6 +1015,19 @@ final class LocalStockfish {
         assert(GameAnalysis.isBlunder(100, 0, 1))
         assert(GameAnalysis.isBlunder(0, 100, -1))
         assert(!GameAnalysis.isBlunder(0, 99, -1))
+        assert(GameAnalysis.isBlunder(0, -50, 1, threshold: 50))
+        assert(!GameAnalysis.isBlunder(0, -49, 1, threshold: 50))
+        assert(GameAnalysis.isBlunder(0, 200, -1, threshold: 200))
+        assert(!GameAnalysis.isBlunder(0, 199, -1, threshold: 200))
+        assert(!GameAnalysis.isBlunder(0, 200, 1, threshold: 100))
+        let gameKey = "game:user"
+        let firstKey = GameAnalysis.completionKey(for: gameKey, threshold: 50)
+        let secondKey = GameAnalysis.completionKey(for: gameKey, threshold: 100)
+        let otherKey = GameAnalysis.completionKey(for: "other:user", threshold: 50)
+        assert(firstKey != secondKey)
+        let updated = GameAnalysis.updatedCompletions([firstKey, otherKey, "sf18:game:user"], gameKey: gameKey, threshold: 100)
+        assert(updated == [secondKey, otherKey])
+        assert(!updated.contains(firstKey))
         print("Stockfish b5 regression passed", before, after)
     }
 #endif
@@ -984,6 +1068,7 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     var note: String = ""
     var fen: String? = nil
     var stockfishDepth: Int? = nil
+    var retainedNoteOnly: Bool? = nil
 
     static func fenPlacement(_ ranks: [String]) -> String {
         ranks.map { rank in
@@ -1011,10 +1096,20 @@ struct ReviewCard: Codable, Identifiable, Sendable {
     static let sample = ReviewCard(id: "sample", ranks: ["r.bqkb.r","pppp.ppp","..n..n..","....p...","..B.P...","...P....","PPP..PPP","RNBQK.NR"], from: Square(file: 6,rank: 0), to: Square(file: 5,rank: 2), move: "Nf3", white: true, before: nil, after: nil, fen: "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/3P4/PPP2PPP/RNBQK1NR w KQkq - 1 4")
 }
 struct GameAnalysis {
-    static let searchDepth = 18
+    static let searchDepth = 14
 
-    static func isBlunder(_ before: Int, _ after: Int, _ color: Int) -> Bool {
-        (before - after) * color >= 100
+    static func completionKey(for gameKey: String, threshold: Int) -> String {
+        "sf\(searchDepth)-t\(threshold):" + gameKey
+    }
+
+    static func updatedCompletions(_ completed: Set<String>, gameKey: String, threshold: Int) -> Set<String> {
+        var result = completed.filter { $0 != gameKey && !$0.hasSuffix(":" + gameKey) }
+        result.insert(completionKey(for: gameKey, threshold: threshold))
+        return result
+    }
+
+    static func isBlunder(_ before: Int, _ after: Int, _ color: Int, threshold: Int = 100) -> Bool {
+        (before - after) * color >= threshold
     }
     static func tokens(_ pgn: String) throws -> [String] {
         if pgn.range(of: "(?m)^\\s*\\[(FEN|SetUp)\\s", options: .regularExpression) != nil { throw ImportFailure.unsupported }
@@ -1028,7 +1123,7 @@ struct GameAnalysis {
         text = text.replacingOccurrences(of: "\\d+\\.(?:\\.\\.)?|\\$\\d+", with: " ", options: .regularExpression)
         return text.split(whereSeparator: \.isWhitespace).map(String.init).filter { !["1-0","0-1","1/2-1/2","*","e.p."].contains($0) }
     }
-    static func analyze(_ game: ImportedGame, username: String, progress: @MainActor @Sendable (Int, Int) -> Void) async throws -> [ReviewCard] {
+    static func analyze(_ game: ImportedGame, username: String, threshold: Int, progress: @MainActor @Sendable (Int, Int) -> Void) async throws -> [ReviewCard] {
         let color: Int
         if game.white.lowercased() == username.lowercased() { color = 1 }
         else if game.black.lowercased() == username.lowercased() { color = -1 }
@@ -1046,7 +1141,7 @@ struct GameAnalysis {
                 await progress(ply / 2 + 1, (moves.count + (color == 1 ? 1 : 0)) / 2)
                 let before = try await LocalStockfish.shared.whiteScore(p)
                 let after = try await LocalStockfish.shared.whiteScore(next)
-                if isBlunder(before, after, color) {
+                if isBlunder(before, after, color, threshold: threshold) {
                     cards.append(ReviewCard(id: game.id + ":" + username.lowercased() + ":\(ply)", ranks: p.ranks, from: Square(file: move.from%8,rank: move.from/8), to: Square(file: move.to%8,rank: move.to/8), move: san, white: color == 1, before: before, after: after, fen: p.fen, stockfishDepth: searchDepth))
                 }
             }

@@ -1,6 +1,6 @@
 # Blunder Flashcards
 
-Import Chess.com or Lichess games and review mistakes on iPhone. Stockfish runs locally at depth 18 with two search threads and a 32 MB hash table. Both NNUE files ship with the package. Network access is needed for game downloads.
+Import Chess.com or Lichess games and review mistakes on iPhone. Stockfish runs locally at depth 14 with four search threads and a 32 MB hash table. Both NNUE files ship with the package. Network access is needed for game downloads.
 
 ## Run
 1. Clone this repository and open BlunderFlashcards.xcodeproj in Xcode 15 or later.
@@ -9,7 +9,7 @@ Import Chess.com or Lichess games and review mistakes on iPhone. Stockfish runs 
 4. Connect/unlock your iPhone, enable Developer Mode if prompted, and choose it as the run destination.
 5. Press Command-R.
 
-Requires iOS 17 or newer. Allow Xcode to resolve the pinned Swift package on the first build. Reimport older games to replace legacy scores. Unconfirmed older cards with notes are kept and marked unverified.
+Requires iOS 17 or newer. Allow Xcode to resolve the pinned Swift package on the first build. Choose a blunder threshold from -5.0 to -0.5 (default -1.0); it applies to either player color. Reimporting a game after changing the threshold or engine depth replaces its analysis; games already analyzed at the current settings are skipped and identified on the import screen. Cards with personal notes that are no longer flagged are retained and labeled. The review screen shows the actual recorded analysis depth and supports shuffling the entire saved collection.
 
 ## Verification
 
